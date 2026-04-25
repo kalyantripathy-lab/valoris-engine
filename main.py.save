@@ -1,0 +1,238 @@
+import pandas as pd
+import re
+
+df = pd.read_excel(
+    "Jumio 18 Months Vendor Expense Trend_Val analysis_v2 (3).xlsx",
+    sheet_name="Raw Data"
+)
+
+df_clean = df[[
+    "Name", "Amount", "Date", "Account", "L1 Category"
+]].copy()
+
+df_clean.columns = ["Vendor", "Amount", "Date", "Account", "L0_Category"]
+
+df_clean["Amount"] = pd.to_numeric(df_clean["Amount"], errors="coerce")
+df_clean = df_clean.dropna(subset=["Amount"])
+df_clean["Vendor"] = df_clean["Vendor"].ffill().fillna("UNKNOWN_VENDOR")
+
+ORIGINAL_GL = df_clean["Amount"].sum()
+
+def normalize_vendor(name):
+    name = str(name).upper()
+    name = re.sub(r'[^A-Z0-9 ]', ' ', name)
+    suffixes = ["PVT LTD", "PRIVATE LIMITED", "LTD", "LIMITED", "INC", "LLC"]
+    for s in suffixes:
+        name = name.replace(s, "")
+    return re.sub(r'\s+', ' ', name).strip()
+
+df_clean["Vendor_Norm"] = df_clean["Vendor"].apply(normalize_vendor)
+
+bad_patterns = [
+    "CREDIT CARD",
+    "AP CREDIT CARD",
+    "PAYROLL",
+    "REIMBURSEMENT",
+    "CLEARING"
+]
+
+pattern = "|".join(bad_patterns)
+
+bad_rows = df_clean[df_clean["Vendor_Norm"].str.contains(pattern, case=False, na=False)]
+BAD_SPEND = bad_rows["Amount"].sum()
+
+df_clean_cleaned = df_clean[
+    ~df_clean["Vendor_Norm"].str.contains(pattern, case=False, na=False)
+].copy()
+
+CLEAN_GL = df_clean_cleaned["Amount"].sum()
+
+vendor_summary = (
+    df_clean_cleaned
+    .groupby("Vendor_Norm", as_index=False)
+    .agg(
+        Net_Spend=("Amount", "sum"),
+        Transaction_Count=("Amount", "count")
+    )
+)
+
+vendor_category = (
+    df_clean_cleaned
+    .groupby(["Vendor_Norm", "L0_Category"], as_index=False)
+    .agg(Net_Spend=("Amount", "sum"))
+)
+
+vendor_category["Abs"] = vendor_category["Net_Spend"].abs()
+
+primary = (
+    vendor_category
+    .sort_values(["Vendor_Norm", "Abs"], ascending=[True, False])
+    .drop_duplicates("Vendor_Norm")
+    [["Vendor_Norm", "L0_Category"]]
+    .rename(columns={"L0_Category": "Primary_Category"})
+)
+
+vendor_summary = vendor_summary.merge(primary, on="Vendor_Norm", how="left")
+vendor_summary = vendor_summary.sort_values("Net_Spend", ascending=False)
+
+# =========================
+# FIXED RISK MODEL
+# =========================
+positive_vendor_spend = vendor_summary[vendor_summary["Net_Spend"] > 0]["Net_Spend"].sum()
+
+vendor_summary["Spend_%"] = vendor_summary["Net_Spend"] / positive_vendor_spend * 100
+vendor_summary["Risk_Flag"] = "OK"
+
+vendor_summary.loc[
+    vendor_summary["Vendor_Norm"].str.contains("UNKNOWN", case=False, na=False),
+    "Risk_Flag"
+] = "DATA_QUALITY_UNKNOWN_VENDOR"
+
+vendor_summary.loc[
+    vendor_summary["Net_Spend"] < 0,
+    "Risk_Flag"
+] = "CREDIT_NEGATIVE_VENDOR"
+
+vendor_summary.loc[
+    vendor_summary["Net_Spend"] == 0,
+    "Risk_Flag"
+] = "ZERO_NET_VENDOR"
+
+vendor_summary.loc[
+    (vendor_summary["Net_Spend"] > 0) & (vendor_summary["Spend_%"] >= 10),
+    "Risk_Flag"
+] = "HIGH_DEPENDENCY"
+
+vendor_summary.loc[
+    (vendor_summary["Net_Spend"] > 0) &
+    (vendor_summary["Spend_%"] < 10) &
+    (vendor_summary["Spend_%"] >= 1),
+    "Risk_Flag"
+] = "CORE_VENDOR"
+
+vendor_summary.loc[
+    (vendor_summary["Net_Spend"] > 0) &
+    (vendor_summary["Spend_%"] < 1),
+    "Risk_Flag"
+] = "TAIL_VENDOR"
+
+risk_summary = (
+    vendor_summary
+    .groupby("Risk_Flag", as_index=False)
+    .agg(
+        Vendor_Count=("Vendor_Norm", "count"),
+        Net_Spend=("Net_Spend", "sum")
+    )
+)
+
+risk_summary["Share_%"] = risk_summary["Net_Spend"] / CLEAN_GL * 100
+risk_summary = risk_summary.sort_values("Net_Spend", ascending=False)
+
+category_summary = (
+    vendor_summary
+    .groupby("Primary_Category", as_index=False)
+    .agg(Net_Spend=("Net_Spend", "sum"))
+)
+
+category_summary["Share_%"] = category_summary["Net_Spend"] / CLEAN_GL * 100
+category_summary = category_summary.sort_values("Net_Spend", ascending=False)
+
+top10 = vendor_summary.head(10)
+top20 = vendor_summary.head(20)
+
+top10_spend = vendor_summary.head(10)["Net_Spend"].sum()
+top20_spend = vendor_summary.head(20)["Net_Spend"].sum()
+top50_spend = vendor_summary.head(50)["Net_Spend"].sum()
+
+concentration = pd.DataFrame({
+    "Metric": ["Top 10", "Top 20", "Top 50"],
+    "Spend": [top10_spend, top20_spend, top50_spend],
+    "Share_%": [
+        top10_spend / CLEAN_GL * 100,
+        top20_spend / CLEAN_GL * 100,
+        top50_spend / CLEAN_GL * 100
+    ]
+})
+
+category_vendor_cube = (
+    vendor_summary
+    .groupby(["Primary_Category", "Vendor_Norm"], as_index=False)
+    .agg(
+        Net_Spend=("Net_Spend", "sum"),
+        Transaction_Count=("Transaction_Count", "sum")
+    )
+)
+
+category_vendor_cube = category_vendor_cube.sort_values(
+    ["Primary_Category", "Net_Spend"],
+    ascending=[True, False]
+)
+
+top20_by_category = (
+    category_vendor_cube
+    .groupby("Primary_Category", group_keys=False)
+    .head(20)
+    .reset_index(drop=True)
+)
+
+qa_control = pd.DataFrame({
+    "Metric": [
+        "Original GL",
+        "Removed Bad Vendor Spend",
+        "Clean GL",
+        "Vendor Cube Total",
+        "Clean Control Variance",
+        "Status"
+    ],
+    "Value": [
+        ORIGINAL_GL,
+        BAD_SPEND,
+        CLEAN_GL,
+        vendor_summary["Net_Spend"].sum(),
+        CLEAN_GL - vendor_summary["Net_Spend"].sum(),
+        "PASS" if round(CLEAN_GL, 2) == round(vendor_summary["Net_Spend"].sum(), 2) else "FAIL"
+    ]
+})
+
+positive_spend = df_clean_cleaned[df_clean_cleaned["Amount"] > 0]["Amount"].sum()
+negative_spend = df_clean_cleaned[df_clean_cleaned["Amount"] < 0]["Amount"].sum()
+credit_intensity = abs(negative_spend) / positive_spend if positive_spend else 0
+
+credit_intelligence = pd.DataFrame({
+    "Metric": [
+        "Positive Spend",
+        "Negative Spend",
+        "Credit Intensity %",
+        "Credit Flag"
+    ],
+    "Value": [
+        positive_spend,
+        negative_spend,
+        credit_intensity * 100,
+        "HIGH" if credit_intensity > 0.03 else "OK"
+    ]
+})
+
+output_file = "valoris_spend_cube_output.xlsx"
+
+with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
+    qa_control.to_excel(writer, sheet_name="QA_Control", index=False)
+    vendor_summary.to_excel(writer, sheet_name="Vendor_Cube", index=False)
+    category_summary.to_excel(writer, sheet_name="Category_Summary", index=False)
+    top10.to_excel(writer, sheet_name="Top10_Overall", index=False)
+    top20.to_excel(writer, sheet_name="Top20_Overall", index=False)
+    concentration.to_excel(writer, sheet_name="Concentration", index=False)
+    top20_by_category.to_excel(writer, sheet_name="Top20_By_Category", index=False)
+    credit_intelligence.to_excel(writer, sheet_name="Credit_Intelligence", index=False)
+    risk_summary.to_excel(writer, sheet_name="Risk_Summary", index=False)
+    bad_rows.to_excel(writer, sheet_name="Removed_Bad_Vendors", index=False)
+    df_clean_cleaned.to_excel(writer, sheet_name="Clean_GL_Data", index=False)
+
+print("Excel output created:", output_file)
+print("Original GL:", ORIGINAL_GL)
+print("Removed Bad Vendor Spend:", BAD_SPEND)
+print("Clean GL:", CLEAN_GL)
+print("Vendor Cube Total:", vendor_summary["Net_Spend"].sum())
+print("Status:", "PASS" if round(CLEAN_GL, 2) == round(vendor_summary["Net_Spend"].sum(), 2) else "FAIL")
+print("\nRisk Summary:")
+print(risk_summary)
