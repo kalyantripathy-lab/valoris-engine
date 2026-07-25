@@ -28,13 +28,21 @@ COLUMN_ALIASES = {
     "Category": ["category", "account", "account name", "gl account", "account_code"],
 }
 
+# Vendors that should never appear in overlap detection
+EXCLUDE_FROM_OVERLAP = {
+    "UNKNOWN VENDOR",
+    "UNKNOWN_VENDOR",
+    "UNIDENTIFIED VENDOR SETTLEMENT",
+    "UNIDENTIFIED VENDOR",
+    "CLEARING SUSPENSE 22417",
+    "AP CLEARING",
+    "MISC VENDOR TBD",
+    "NON VENDOR",
+    "ROU AMORTIZATION CF",
+}
+
 # ─────────────────────────────────────────────
 # VELOCITY L1 TAXONOMY
-# (vendor keyword → L0, L1, L2, Tier)
-# Tier 1: ERP/CRM/CS/Workspace/HRIS/Identity
-# Tier 2: Cloud Infra/DevOps/Observability/Security
-# Tier 3: GTM stack
-# Tier 4: PM/Docs/Comms/Finance/Procurement
 # ─────────────────────────────────────────────
 
 VENDOR_TAXONOMY = {
@@ -87,6 +95,8 @@ VENDOR_TAXONOMY = {
     "GITLAB": ("IT / R&D / Engineering", "DevOps", "Source Control & CI", 2),
     "CIRCLECI": ("IT / R&D / Engineering", "DevOps", "CI/CD", 2),
     "DOCKER": ("IT / R&D / Engineering", "DevOps", "Containerisation", 2),
+    "VERCEL": ("IT / R&D / Engineering", "DevOps", "Deployment", 2),
+    "RENDER": ("IT / R&D / Engineering", "DevOps", "Deployment", 2),
     # Tier 2 — Observability
     "DATADOG": ("IT / R&D / Engineering", "Observability", "Monitoring & APM", 2),
     "SUMO LOGIC": ("IT / R&D / Engineering", "Observability", "Log Management", 2),
@@ -100,6 +110,7 @@ VENDOR_TAXONOMY = {
     "CROWDSTRIKE": ("IT / R&D / Engineering", "Security", "Endpoint Security", 2),
     "SENTINELONE": ("IT / R&D / Engineering", "Security", "Endpoint Security", 2),
     "SNYK": ("IT / R&D / Engineering", "Security", "Application Security", 2),
+    "1PASSWORD": ("IT / R&D / Engineering", "Security", "Password Management", 2),
     # Tier 3 — Marketing Automation
     "MARKETO": ("GTM", "Marketing Automation", "B2B Marketing", 3),
     "MAILCHIMP": ("GTM", "Marketing Automation", "Email Marketing", 3),
@@ -113,18 +124,21 @@ VENDOR_TAXONOMY = {
     "APOLLO": ("GTM", "Revenue Intelligence", "Sales Intelligence", 3),
     "ZOOMINFO": ("GTM", "Revenue Intelligence", "Sales Intelligence", 3),
     "LUSHA": ("GTM", "Revenue Intelligence", "Sales Intelligence", 3),
+    "LOOM": ("GTM", "Revenue Intelligence", "Video Messaging", 3),
+    "CALENDLY": ("GTM", "Revenue Intelligence", "Scheduling", 3),
     # Tier 3 — BI & Analytics
     "TABLEAU": ("GTM", "BI & Analytics", "Data Visualisation", 3),
     "LOOKER": ("GTM", "BI & Analytics", "Data Visualisation", 3),
     "MIXPANEL": ("GTM", "BI & Analytics", "Product Analytics", 3),
     "AMPLITUDE": ("GTM", "BI & Analytics", "Product Analytics", 3),
-    # Tier 4 — Project Management
+    # Tier 4 — Project Management & Design
     "JIRA": ("Software (SaaS)", "Project Management", "Engineering PM", 4),
     "ASANA": ("Software (SaaS)", "Project Management", "Work Management", 4),
     "MONDAY": ("Software (SaaS)", "Project Management", "Work Management", 4),
     "NOTION": ("Software (SaaS)", "Project Management", "Docs & Wiki", 4),
     "CONFLUENCE": ("Software (SaaS)", "Project Management", "Docs & Wiki", 4),
     "LINEAR": ("Software (SaaS)", "Project Management", "Engineering PM", 4),
+    "FIGMA": ("Software (SaaS)", "Project Management", "Design", 4),
     # Tier 4 — Finance & Procurement
     "SPENDFLO": ("Software (SaaS)", "Procurement", "SaaS Procurement", 4),
     "COUPA": ("Software (SaaS)", "Procurement", "Enterprise Procurement", 4),
@@ -186,8 +200,21 @@ def clean_amount(s):
 
 def normalize_vendor(raw_name):
     name = str(raw_name).upper().strip()
+
     if name in ["", "NAN", "NONE", "NULL", "0"]:
-        return "UNKNOWN_VENDOR"
+        return "UNKNOWN VENDOR"
+
+    # Strip Ramp transaction prefix — extract real vendor name
+    ramp_match = re.match(r'^RAMP\s+TXN\s+\d+\s+(.+)$', name)
+    if ramp_match:
+        name = ramp_match.group(1).strip()
+
+    # Strip other card/reseller prefixes
+    for prefix in ["V594 ", "V3862 ", "V1435 ", "V2172 ", "V2088 ", "V4212 ", "V3815 "]:
+        if name.startswith(prefix):
+            name = name[len(prefix):].strip()
+
+    name = re.sub(r"^V\d{3,5}\s+", "", name)
 
     name = re.sub(r"[^A-Z0-9 &]", " ", name)
 
@@ -197,7 +224,7 @@ def normalize_vendor(raw_name):
         name = re.sub(rf"\b{m}\b", "", name)
 
     name = re.sub(r"\b20\d{2}\b", "", name)
-    name = re.sub(r"\b\d{2}\b", "", name)
+    name = re.sub(r"\b\d{4,}\b", "", name)
 
     for w in NOISE:
         name = re.sub(rf"\b{w}\b", "", name)
@@ -205,8 +232,9 @@ def normalize_vendor(raw_name):
     name = re.sub(r"\s+", " ", name).strip()
 
     if name in ["", "NAN", "NONE", "NULL"]:
-        return "UNKNOWN_VENDOR"
+        return "UNKNOWN VENDOR"
 
+    # Parent rollup
     for keyword, parent in PARENT_ROLLUP.items():
         if keyword in name:
             return parent
@@ -254,7 +282,7 @@ def process_single_company(file_path, company_label):
     )
     if desc_col:
         df["Vendor"] = df["Vendor"].fillna(df_raw[desc_col])
-    df["Vendor"] = df["Vendor"].fillna("UNKNOWN_VENDOR")
+    df["Vendor"] = df["Vendor"].fillna("UNKNOWN VENDOR")
 
     df["Amount"] = clean_amount(df_raw[amount_col])
     df = df.dropna(subset=["Amount"])
@@ -291,13 +319,18 @@ def detect_overlaps(df_a, df_b):
     path1 = []
     path2 = []
 
-    vendors_a = set(df_a[df_a["Vendor_Norm"] != "UNKNOWN_VENDOR"]["Vendor_Norm"].unique())
-    vendors_b = set(df_b[df_b["Vendor_Norm"] != "UNKNOWN_VENDOR"]["Vendor_Norm"].unique())
+    # Exclude unknown/unclassified vendors from overlap detection
+    eligible_a = df_a[~df_a["Vendor_Norm"].isin(EXCLUDE_FROM_OVERLAP)]
+    eligible_b = df_b[~df_b["Vendor_Norm"].isin(EXCLUDE_FROM_OVERLAP)]
+
+    vendors_a = set(eligible_a["Vendor_Norm"].unique())
+    vendors_b = set(eligible_b["Vendor_Norm"].unique())
     common_vendors = vendors_a & vendors_b
 
+    # Path 1 — same vendor both sides
     for vendor in common_vendors:
-        row_a = df_a[df_a["Vendor_Norm"] == vendor].iloc[0]
-        row_b = df_b[df_b["Vendor_Norm"] == vendor].iloc[0]
+        row_a = eligible_a[eligible_a["Vendor_Norm"] == vendor].iloc[0]
+        row_b = eligible_b[eligible_b["Vendor_Norm"] == vendor].iloc[0]
         spend_a = float(row_a["Net_Spend"])
         spend_b = float(row_b["Net_Spend"])
         combined = spend_a + spend_b
@@ -315,26 +348,30 @@ def detect_overlaps(df_a, df_b):
             "Priority": f"Tier {tier}"
         })
 
-    categories_a = set(df_a["L1"].unique()) - {"Unknown"}
-    categories_b = set(df_b["L1"].unique()) - {"Unknown"}
+    # Path 2 — same L1 category, different vendors
+    categories_a = set(eligible_a["L1"].unique()) - {"Unknown"}
+    categories_b = set(eligible_b["L1"].unique()) - {"Unknown"}
     shared_categories = categories_a & categories_b
 
     for category in shared_categories:
-        vendors_in_cat_a = df_a[
-            (df_a["L1"] == category) & (~df_a["Vendor_Norm"].isin(common_vendors))
+        vendors_in_cat_a = eligible_a[
+            (eligible_a["L1"] == category) &
+            (~eligible_a["Vendor_Norm"].isin(common_vendors))
         ]["Vendor_Norm"].tolist()
-        vendors_in_cat_b = df_b[
-            (df_b["L1"] == category) & (~df_b["Vendor_Norm"].isin(common_vendors))
+
+        vendors_in_cat_b = eligible_b[
+            (eligible_b["L1"] == category) &
+            (~eligible_b["Vendor_Norm"].isin(common_vendors))
         ]["Vendor_Norm"].tolist()
 
         if not vendors_in_cat_a or not vendors_in_cat_b:
             continue
 
-        spend_a = float(df_a[df_a["L1"] == category]["Net_Spend"].sum())
-        spend_b = float(df_b[df_b["L1"] == category]["Net_Spend"].sum())
+        spend_a = float(eligible_a[eligible_a["L1"] == category]["Net_Spend"].sum())
+        spend_b = float(eligible_b[eligible_b["L1"] == category]["Net_Spend"].sum())
         combined = spend_a + spend_b
 
-        tier_vals = df_a[df_a["L1"] == category]["Tier"].dropna()
+        tier_vals = eligible_a[eligible_a["L1"] == category]["Tier"].dropna()
         tier = int(tier_vals.iloc[0]) if len(tier_vals) > 0 else 4
 
         path2.append({
