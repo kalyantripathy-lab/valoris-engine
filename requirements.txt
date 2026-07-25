@@ -4,3 +4,5 @@ pandas
 openpyxl
 python-multipart
 python-pptx
+psycopg2-binary
+ 
