@@ -1,3 +1,11 @@
+@app.get("/")
+def health_check():
+    return {
+        "status": "ok",
+        "product": "Velocity Integration",
+        "version": "v1-diagnostic",
+        "message": "Two GL files in. Overlap map and consolidation plan out."
+    }
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 import tempfile
