@@ -1,3 +1,4 @@
+import os
 import re
 import pandas as pd
 
@@ -7,8 +8,19 @@ import pandas as pd
 
 LEGAL_SUFFIXES = [
     "LTD", "LIMITED", "PVT", "PRIVATE", "INC", "LLC", "GMBH",
-    "AG", "CORP", "CO", "BV", "PLC", "SAS", "SARL", "LLP"
+    "AG", "CORP", "CO", "BV", "PLC", "SAS", "SARL", "LLP",
+    "CORPORATION", "UNLIMITED COMPANY", "N V", "P C", "S A"
 ]
+
+# Country/region/branch qualifiers stripped from vendor names during
+# normalization. Longest phrases first so multi-word tokens (e.g.
+# "NORTH AMERICA") match intact before their component words would.
+GEO_TOKENS = sorted([
+    "UK", "US", "USA", "INDIA", "EUROPE", "EMEA", "IRELAND", "CANADA",
+    "APAC", "GERMANY", "FRANCE", "SINGAPORE", "AUSTRALIA", "JAPAN",
+    "BRAZIL", "MEXICO", "NORTH AMERICA", "LATAM", "CY", "BRANCH",
+    "REGION", "GLOBAL", "INTERNATIONAL", "WORLDWIDE"
+], key=len, reverse=True)
 
 NOISE = [
     "BAU", "INCLUDING", "SHIFT", "CHARGE", "ALLOWANCE", "SERVICES",
@@ -280,7 +292,7 @@ PARENT_ROLLUP = {
     "DEEL INDIA": "DEEL",
     "NEW RELIC UK": "NEW RELIC",
     "DATADOG UK": "DATADOG",
-    "STRIPE PAYMENTS EUROPE": "STRIPE",
+    "STRIPE PAYMENTS": "STRIPE",
     "STRIPE INDIA": "STRIPE",
     "SALESFORCE IRELAND": "SALESFORCE",
     "OKTA UK": "OKTA",
@@ -292,6 +304,7 @@ PARENT_ROLLUP = {
     "IRONCLAD EUROPE": "IRONCLAD",
     "IRONCLAD INDIA": "IRONCLAD",
     "DOCUSIGN INTERNATIONAL EMEA": "DOCUSIGN",
+    "AMAZON WEB": "AMAZON",
 }
 
 # ─────────────────────────────────────────────
@@ -346,6 +359,8 @@ def normalize_vendor(raw_name):
 
     for s in LEGAL_SUFFIXES:
         name = re.sub(rf"\b{s}\b", "", name)
+    for g in GEO_TOKENS:
+        name = re.sub(rf"\b{g}\b", "", name)
     for m in MONTHS:
         name = re.sub(rf"\b{m}\b", "", name)
 
@@ -386,11 +401,48 @@ def df_to_records(df):
     return df.fillna("").to_dict(orient="records")
 
 
+def company_name_from_filename(filename):
+    """
+    Derive a normalized company name from an uploaded GL filename, so it
+    can be compared against Vendor_Norm values for intercompany detection.
+    """
+    base = str(filename)
+    base = os.path.basename(base)
+    base = os.path.splitext(base)[0]
+    base = re.sub(r"[^A-Za-z0-9 ]", " ", base)
+
+    strip_words = ["SYNTHETIC", "GL", "DEIDENTIFIED", "DATA", "FILE", "EXPORT"]
+    for w in strip_words:
+        base = re.sub(rf"\b{w}\b", " ", base, flags=re.IGNORECASE)
+
+    base = re.sub(r"\s+", " ", base).strip()
+    return normalize_vendor(base)
+
+
+def is_related_party(vendor_norm, company_names_norm):
+    """
+    True if vendor_norm is (or contains, for names 6+ chars) any of the
+    given normalized company names — flags a company's own subsidiary or
+    entity billing as intercompany spend rather than a third-party vendor.
+    """
+    if not vendor_norm:
+        return False
+    for company_norm in company_names_norm:
+        if not company_norm:
+            continue
+        if vendor_norm == company_norm:
+            return True
+        if len(company_norm) >= 6 and company_norm in vendor_norm:
+            return True
+    return False
+
+
 # ─────────────────────────────────────────────
 # SINGLE COMPANY PROCESSING
 # ─────────────────────────────────────────────
 
-def process_single_company(file_path, company_label):
+def process_single_company(file_path, company_label, other_company_names_norm=None):
+    other_company_names_norm = other_company_names_norm or []
     df_raw = pd.read_excel(file_path)
     df_raw = df_raw.dropna(how="all")
 
@@ -432,6 +484,10 @@ def process_single_company(file_path, company_label):
     )
     vendor_agg["Company"] = company_label
 
+    vendor_agg["Is_Related_Party"] = vendor_agg["Vendor_Norm"].apply(
+        lambda v: is_related_party(v, other_company_names_norm)
+    )
+
     taxonomy_rows = vendor_agg["Vendor_Norm"].apply(
         lambda v: pd.Series(get_taxonomy(v), index=["L0", "L1", "L2", "Tier"])
     )
@@ -452,8 +508,14 @@ def detect_overlaps(df_a, df_b):
     path1 = []
     path2 = []
 
-    eligible_a = df_a[~df_a["Vendor_Norm"].isin(EXCLUDE_FROM_OVERLAP)]
-    eligible_b = df_b[~df_b["Vendor_Norm"].isin(EXCLUDE_FROM_OVERLAP)]
+    eligible_a = df_a[
+        (~df_a["Vendor_Norm"].isin(EXCLUDE_FROM_OVERLAP)) &
+        (~df_a["Is_Related_Party"])
+    ]
+    eligible_b = df_b[
+        (~df_b["Vendor_Norm"].isin(EXCLUDE_FROM_OVERLAP)) &
+        (~df_b["Is_Related_Party"])
+    ]
 
     vendors_a = set(eligible_a["Vendor_Norm"].unique())
     vendors_b = set(eligible_b["Vendor_Norm"].unique())
@@ -596,9 +658,19 @@ def generate_consolidation_plan(path1, path2):
 # MAIN ENTRY POINT
 # ─────────────────────────────────────────────
 
-def run_velocity_engine(file_path_a, file_path_b):
-    df_a, ctrl_a, agg_a, var_a, status_a = process_single_company(file_path_a, "A")
-    df_b, ctrl_b, agg_b, var_b, status_b = process_single_company(file_path_b, "B")
+def run_velocity_engine(file_path_a, file_path_b, filename_a=None, filename_b=None):
+    company_name_a = company_name_from_filename(filename_a) if filename_a else ""
+    company_name_b = company_name_from_filename(filename_b) if filename_b else ""
+    # Related-party billing can appear on either side of the deal, so both
+    # company names are checked against both companies' vendor lists.
+    both_company_names = [n for n in [company_name_a, company_name_b] if n]
+
+    df_a, ctrl_a, agg_a, var_a, status_a = process_single_company(
+        file_path_a, "A", other_company_names_norm=both_company_names
+    )
+    df_b, ctrl_b, agg_b, var_b, status_b = process_single_company(
+        file_path_b, "B", other_company_names_norm=both_company_names
+    )
 
     if status_a != "RECONCILED" or status_b != "RECONCILED":
         return {
@@ -629,8 +701,18 @@ def run_velocity_engine(file_path_a, file_path_b):
     path1, path2 = detect_overlaps(df_a, df_b)
     plan = generate_consolidation_plan(path1, path2)
 
-    top_a = df_to_records(df_a.head(10)[["Vendor_Norm", "Net_Spend", "Txn", "L1", "Tier"]])
-    top_b = df_to_records(df_b.head(10)[["Vendor_Norm", "Net_Spend", "Txn", "L1", "Tier"]])
+    non_related_a = df_a[~df_a["Is_Related_Party"]]
+    non_related_b = df_b[~df_b["Is_Related_Party"]]
+
+    top_a = df_to_records(non_related_a.head(10)[["Vendor_Norm", "Net_Spend", "Txn", "L1", "Tier"]])
+    top_b = df_to_records(non_related_b.head(10)[["Vendor_Norm", "Net_Spend", "Txn", "L1", "Tier"]])
+
+    related_party_flagged_a = df_to_records(
+        df_a[df_a["Is_Related_Party"]][["Vendor_Norm", "Net_Spend", "Txn", "L1", "Tier"]]
+    )
+    related_party_flagged_b = df_to_records(
+        df_b[df_b["Is_Related_Party"]][["Vendor_Norm", "Net_Spend", "Txn", "L1", "Tier"]]
+    )
 
     path1_spend = sum(r["Combined_Spend"] for r in path1)
     path2_spend = sum(r["Combined_Spend"] for r in path2)
@@ -673,6 +755,8 @@ def run_velocity_engine(file_path_a, file_path_b):
         "consolidation_plan": plan,
         "top_vendors_a": top_a,
         "top_vendors_b": top_b,
+        "related_party_flagged_a": related_party_flagged_a,
+        "related_party_flagged_b": related_party_flagged_b,
         "dependency_model": {
             "rule1": "Workspace + SSO + Endpoint Security gates everything — decide first",
             "rule2": "ERP follows Workspace + SSO decision",
