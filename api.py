@@ -77,7 +77,11 @@ async def analyze_dual(
         path_b = tmp_b.name
 
     try:
-        result = run_velocity_engine(path_a, path_b)
+        result = run_velocity_engine(
+            path_a, path_b,
+            filename_a=file_a.filename,
+            filename_b=file_b.filename
+        )
 
         # Write to Postgres — the learning loop
         deal_id = None
